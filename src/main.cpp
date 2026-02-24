@@ -7,6 +7,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <time.h>
+#include <Preferences.h>
 
 // OLED Display Settings
 #define SCREEN_WIDTH 128
@@ -22,9 +23,6 @@ const int daylightOffset_sec = 3600;
 
 // WiFi Manager
 WiFiManager wm;
-
-// Reset button for WiFi settings
-#define WIFI_RESET_BUTTON 27  // GPIO 27
 
 // ADS1256 Pin Definitions (VSPI)
 #define ADS_CS 5
@@ -79,18 +77,21 @@ const int BUFFER_SIZE = 1000;  // 1 full second of samples (60 cycles at 60Hz)
 boolean startupFlag = true;
 
 // Calibration
-float CALIBRATION_FACTOR = 214.347;
+Preferences preferences;
+
+float calibrationFactor = 1.0;
+float CALIBRATION_FACTOR_DEFAULT = 214.347;  // default
 bool autoCalibrated = false;
 bool calibrationRequested = false;
 
 // Event log structure
 struct EventLog {
     char timestamp[20];
-    char description[30];
+    char description[51];
     float voltage;
 };
 
-const int MAX_EVENTS = 10;
+const int MAX_EVENTS = 30;
 EventLog eventLog[MAX_EVENTS];
 int eventCount = 0;
 
@@ -152,8 +153,14 @@ void handleRoot();
 void handleData();
 void handleCalibrate();
 void handleReset();
-void updateDisplay();
+void handleWifiReset();
+void handleCurrent();
+void handleGraph();
+void updateDisplay1();
+void updateDisplay2();
 void initDisplay();
+bool loadCalibration(void);
+void saveCalibration(void);
 
 // ==============================================================================
 // Setup
@@ -165,8 +172,12 @@ void setup() {
 
     Serial.println("\n=== VOLTA2000 AC Voltage Monitor STARTUP ===");
 
-    // Setup WiFi reset button
-    pinMode(WIFI_RESET_BUTTON, INPUT_PULLUP);
+    // load calibration from previous operation
+
+    bool success = loadCalibration();
+    if (!success) {
+        calibrationFactor = CALIBRATION_FACTOR_DEFAULT;
+    }
 
     // Initialize I2C for OLED display
     Serial.println("🗸 Starting I2C Display...");
@@ -177,6 +188,7 @@ void setup() {
 
     // WiFi setup
     Serial.println("🗸 Starting WiFi...");
+
     setupWiFi();
 
     Serial.println("🗸 Starting Real Time Clock...");
@@ -186,6 +198,9 @@ void setup() {
     server.on("/data", handleData);
     server.on("/calibrate", handleCalibrate);
     server.on("/reset", handleReset);
+    server.on("/wifireset", handleWifiReset);
+    server.on("/graph", handleGraph);
+    server.on("/current", handleCurrent);
     server.begin();
 
     // Initialize mutex FIRST
@@ -235,6 +250,17 @@ void setup() {
         "🗸 ADS1256 Status: 0x%02X, MUX: 0x%02X, ADCON: 0x%02X, DRATE: 0x%02X\n",
         status, mux, adcon, drate);
 
+    // DIAGNOSTIC: Read a few samples to verify ADS1256 is working
+    Serial.println("🗸 Testing ADS1256 with 5 sample readings...");
+    for (int i = 0; i < 5; i++) {
+        waitDRDY();
+        int32_t raw = readADC();
+        float voltage = convertToVoltage(raw);
+        Serial.printf("  Sample %d: Raw=%ld (0x%06lX), Voltage=%.4fV\n",
+                      i + 1, raw, raw & 0xFFFFFF, voltage);
+        delay(10);
+    }
+
     if (drate != DRATE_1000SPS) {
         Serial.printf(
             "⚠⚠⚠ ERROR: DRATE register write failed! Expected 0x%02X, got "
@@ -283,6 +309,7 @@ void setup() {
     Serial.print("Web interface is: http://");
     Serial.println(WiFi.localIP());
     Serial.println("\n");
+    addEvent("Restart from power interruption", 0.0);
 }
 
 //=====================================================================
@@ -300,9 +327,6 @@ void loop() {
     if (!sampling) {
         server.handleClient();
     }
-
-    // Check WiFi reset button
-    checkResetButton();
 
     // Check WiFi connection and reconnect if needed
     if (WiFi.status() != WL_CONNECTED) {
@@ -328,7 +352,7 @@ void loop() {
     static unsigned long lastDisplayUpdate = 0;
     if (millis() - lastDisplayUpdate >= 2000) {
         lastDisplayUpdate = millis();
-        updateDisplay();
+        updateDisplay1();
     }
     // print status once in a while.
 
@@ -418,6 +442,7 @@ void samplingTask(void* parameter) {
 void calibrateADCtoRMS() {
     Serial.println("\n🗸 RMS voltage calibration in progress.");
     Serial.println("\n⚠ This calibration assumes 120V currently.");
+    addEvent("Voltage calibration", 120.);
 
     // Get current measurement
     // xSemaphoreTake(dataMutex, portMAX_DELAY);
@@ -430,15 +455,15 @@ void calibrateADCtoRMS() {
     // xSemaphoreGive(dataMutex);
 
     // Calculate new calibration factor
-    float oldFactor = CALIBRATION_FACTOR;
+    float oldFactor = calibrationFactor;
     float uncalibratedReading = currentReading / oldFactor;
     // Serial.printf("DEBUG old calibration: %.3f\n", oldFactor);
     // Serial.printf("DEBUG currentReading: %.3f\n", currentReading);
     if (uncalibratedReading > 0.001) {
-        CALIBRATION_FACTOR = 120.0 / uncalibratedReading;
+        calibrationFactor = 120.0 / uncalibratedReading;
         Serial.println("🗸 Calibration complete:");
         Serial.printf("🗸 Old calibration factor: %.3f\n", oldFactor);
-        Serial.printf("🗸 New calibration factor: %.3f\n\n", CALIBRATION_FACTOR);
+        Serial.printf("🗸 New calibration factor: %.3f\n\n", CALIBRATION_FACTOR_DEFAULT);
     } else {
         Serial.println("⚠ ⚠ ⚠ Calibration failed: input voltage low or ADC not working");
     }
@@ -460,14 +485,76 @@ void initDisplay() {
     // Show startup message
     display.setTextSize(1);
     display.setCursor(0, 0);
-    display.println("Volta2000");
+    display.println("AP: Volta2000");
+    display.println("IP: 192.168.4.1");
     display.println("Initializing...");
+    display.setTextSize(1);
+    display.setCursor(0, 0);
     display.display();
 
     Serial.println("🗸 OLED Display initialized");
 }
 
-void updateDisplay() {
+void updateDisplay2() {
+    display.clearDisplay();
+
+    // Get current time
+    char timeStr[16];
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo)) {
+        strftime(timeStr, sizeof(timeStr), "%H:%M:%S", &timeinfo);
+    } else {
+        snprintf(timeStr, sizeof(timeStr), "--:--:--");
+    }
+
+    // Get voltage data
+    xSemaphoreTake(dataMutex, portMAX_DELAY);
+    float voltage = voltageData.currentVoltage;
+    float lowV = voltageData.lowVoltage;
+    float highV = voltageData.highVoltage;
+    xSemaphoreGive(dataMutex);
+
+    // Yellow area (top 16 pixels): Current voltage and time
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print(voltage, 1);
+    display.print("V");
+
+    // Draw divider line between yellow and blue sections
+    display.drawLine(0, 15, SCREEN_WIDTH - 1, 15, SSD1306_WHITE);
+
+    // Blue area: Show DC offset and calibration factor
+    display.setTextSize(1);
+    display.setCursor(0, 18);
+    display.print("DC:");
+    display.print(DC_OFFSET, 3);
+    display.print("V");
+
+    display.setCursor(0, 28);
+    display.print("Cal:");
+    display.print(calibrationFactor, 1);
+
+    display.setCursor(0, 38);
+    display.print(lowV, 1);
+    display.print("V/");
+    display.print(highV, 1);
+    display.print("V");
+
+    // IP Address and time at bottom
+    display.setCursor(0, 54);
+    display.setTextSize(1);
+    String ipStr = WiFi.localIP().toString();
+    if (ipStr.length() > 15) {
+        ipStr = ipStr.substring(0, 15);
+    }
+    display.print(ipStr);
+    display.print(" ");
+    display.print(timeStr);
+
+    display.display();
+}
+
+void updateDisplay1() {
     display.clearDisplay();
 
     // Get current time
@@ -533,7 +620,7 @@ void addEvent(const char* description, float voltage) {
     char timestamp[20];
     struct tm timeinfo;
     if (getLocalTime(&timeinfo)) {
-        strftime(timestamp, sizeof(timestamp), "%b %d %H:%M", &timeinfo);
+        strftime(timestamp, sizeof(timestamp), "%b %d %H:%M:%S", &timeinfo);
     } else {
         snprintf(timestamp, sizeof(timestamp), "No time");
     }
@@ -555,23 +642,10 @@ void addEvent(const char* description, float voltage) {
     eventCount++;
 }
 
-//-------------------------------------------------------
-// WiFi Functions
-
-void checkResetButton() {
-    if (digitalRead(WIFI_RESET_BUTTON) == LOW) {
-        delay(1000);
-        if (digitalRead(WIFI_RESET_BUTTON) == LOW) {
-            Serial.println("🗸 WIFI Reset requested: resetting WiFi settings.");
-            wm.resetSettings();
-            ESP.restart();
-        }
-    }
-}
 //--------------------
 
 void setupWiFi() {
-    wm.setConfigPortalTimeout(180);
+    wm.setConfigPortalTimeout(300);
 
     // Custom AP name and password
     if (!wm.autoConnect("volta2000", "volta2000")) {
@@ -607,11 +681,10 @@ void initADS1256() {
     delay(10);  // Longer delay
 
     // Configure STATUS register
-    writeRegister(REG_STATUS, 0x06);
+    writeRegister(REG_STATUS, 0x04);
     delay(5);
 
-    // Configure MUX register
-    writeRegister(REG_MUX, 0x01);
+    writeRegister(REG_MUX, 0x01);  // 0x08 = AIN0(+) to AINCOM(-)
     delay(5);
 
     // Configure ADCON register
@@ -734,6 +807,9 @@ void waitDRDY() {
 void scaleRMS() {
     float sumSquares = 0;
     int validSamples = 0;
+    boolean spikeDetected = false;
+    boolean spikeValue = 0.0;
+    int spikeCounter = 0;
 
     // sum up the squares of the samples
 
@@ -742,8 +818,34 @@ void scaleRMS() {
 
         float acVoltage = voltageBuffer[i] - DC_OFFSET;
         sumSquares += acVoltage * acVoltage;
+
+        // look for narrow voltage spikes that would
+        // be lost in the RMS values
+
+        if (acVoltage > 200) {  //~20% over 169V
+            spikeDetected = true;
+            spikeCounter++;
+            if (acVoltage > spikeValue) {
+                spikeValue = acVoltage;
+            }
+        }
+
         validSamples++;
     }
+
+    // report spike if it occured, max once per sampling
+
+    if (spikeDetected) {
+        // max spike voltage reported
+        // assumes spike voltages are contiguous, that is, only one spike
+
+        char eventDesc[30];
+        snprintf(eventDesc, sizeof(eventDesc), "Spike %d ms", spikeCounter);
+        addEvent(eventDesc, spikeValue);
+    }
+    spikeDetected = false;  // clear detection, this code not needed but...
+    spikeCounter = 0;
+    spikeValue = 0;
 
     // check to make sure we at least some valid samples
 
@@ -753,7 +855,7 @@ void scaleRMS() {
         float rms = sqrt(sumSquares / validSamples);
 
         // Apply calibration factor
-        float calibratedRMS = rms * CALIBRATION_FACTOR;
+        float calibratedRMS = rms * calibrationFactor;
 
         // Update shared data
         xSemaphoreTake(dataMutex, portMAX_DELAY);
@@ -765,37 +867,85 @@ void scaleRMS() {
 
         if (calibratedRMS < voltageData.lowVoltage) {
             voltageData.lowVoltage = calibratedRMS;
+
+            // only do a log if it is fairly low
+            // low voltage events are frequent
+
+            if (calibratedRMS < 117.5) {
+                // Add event to log
+                char eventDesc[50];
+                snprintf(eventDesc, sizeof(eventDesc), "New min volt");
+                addEvent(eventDesc, calibratedRMS);
+            }
         }
         if (calibratedRMS > voltageData.highVoltage) {
             voltageData.highVoltage = calibratedRMS;
+
+            // only do a log if voltage is unusually high
+            // low voltage events are more common than high
+            // ones but are more concerning
+
+            if (calibratedRMS > 121.5) {
+                // Add event to log
+                char eventDesc[50];
+                snprintf(eventDesc, sizeof(eventDesc), "New max volt");
+                addEvent(eventDesc, calibratedRMS);
+            }
         }
 
-        if (calibratedRMS < 110.0) {
+        if (calibratedRMS < 114.0) {
             if (calibratedRMS < voltageData.lowVoltage) {
                 voltageData.lowVoltageEvent = true;
                 getTimestamp(voltageData.lastEventTime,
                              sizeof(voltageData.lastEventTime));
 
                 // Add event to log
-                char eventDesc[30];
-                snprintf(eventDesc, sizeof(eventDesc), "undervolt");
+                char eventDesc[50];
+                snprintf(eventDesc, sizeof(eventDesc), "Undervolt -5%%");
                 addEvent(eventDesc, calibratedRMS);
             }
-        } else if (calibratedRMS > 130.0) {
+        } else if (calibratedRMS > 126.0) {
             if (calibratedRMS > voltageData.highVoltage) {
                 voltageData.highVoltageEvent = true;
                 getTimestamp(voltageData.lastEventTime,
                              sizeof(voltageData.lastEventTime));
 
                 // Add event to log
-                char eventDesc[30];
-                snprintf(eventDesc, sizeof(eventDesc), "overvolt");
+                char eventDesc[50];
+                snprintf(eventDesc, sizeof(eventDesc), "Overvolt +5%%");
                 addEvent(eventDesc, calibratedRMS);
             }
         }
 
         xSemaphoreGive(dataMutex);
     }
+}
+
+//----------------- save calibration to NVRam
+
+void saveCalibration() {
+    preferences.begin("cal", false);  // namespace "cal", RW mode
+
+    preferences.putFloat("vtorms", calibrationFactor);
+
+    preferences.end();  // Close storage
+}
+
+//---------------- load calibration from NVram
+
+bool loadCalibration() {
+    preferences.begin("cal", true);  // read-only mode
+
+    bool has = preferences.isKey("vtorms");
+
+    if (has) {
+        calibrationFactor = preferences.getFloat("vtorms", 0.0f);
+        preferences.end();
+        return true;
+    }
+
+    preferences.end();
+    return false;  // Not previously stored
 }
 
 //-------------------------------------------
@@ -861,7 +1011,7 @@ void getTimestamp(char* buffer, size_t bufferSize) {
     }
 }
 
-//-----------------------------------------------------------
+//================================================================
 // DIAGNOSTIC: prints out a status display on sampling
 
 void doStatus() {
@@ -875,7 +1025,7 @@ void doStatus() {
                   voltageData.samplingActive ? "YES" : "NO");
     Serial.printf("Buffer index: %d / %d\n", bufferIndex, BUFFER_SIZE);
     Serial.printf("DC Offset: %.4f V\n", DC_OFFSET);
-    Serial.printf("Cal Factor: %.3f\n", CALIBRATION_FACTOR);
+    Serial.printf("Cal Factor: %.3f\n", calibrationFactor);
     Serial.printf("DRDY pin state: %s\n",
                   digitalRead(ADS_DRDY) ? "HIGH" : "LOW");
     uint8_t chip_id = readRegister(REG_STATUS);
@@ -890,56 +1040,49 @@ void doStatus() {
 // DIAGNOSTIC: RAW READINGS
 
 void diagnosticRawReadings() {
-    Serial.println("\n=== Raw ADC Diagnostic ===");
-    Serial.println("Reading 100 samples...");
+    Serial.println("\n=== CONTINUOUS RAW ADC MONITORING ===");
+    Serial.println("Sampling for 10 seconds...");
 
-    int32_t minRaw = 8388607;
-    int32_t maxRaw = -8388608;
     float minVolt = 999;
     float maxVolt = -999;
     float sumVolt = 0;
+    int samples = 0;
 
-    for (int i = 0; i < 100; i++) {
-        while (digitalRead(ADS_DRDY) == HIGH) {
-            delayMicroseconds(10);
+    unsigned long startTime = millis();
+    while (millis() - startTime < 10000) {  // 10 seconds
+        if (digitalRead(ADS_DRDY) == LOW) {
+            int32_t raw = readADC();
+            float voltage = convertToVoltage(raw);
+
+            if (voltage < minVolt) minVolt = voltage;
+            if (voltage > maxVolt) maxVolt = voltage;
+            sumVolt += voltage;
+            samples++;
+
+            // Print every 100ms
+            if (samples % 100 == 0) {
+                Serial.printf("Sample %d: raw: %d V=%.4f, Min=%.4f, Max=%.4f, Avg=%.4f\n",
+                              samples, raw, voltage, minVolt, maxVolt, sumVolt / samples);
+            }
         }
-
-        int32_t raw = readADC();
-        float voltage = convertToVoltage(raw);
-
-        if (raw < minRaw) minRaw = raw;
-        if (raw > maxRaw) maxRaw = raw;
-        if (voltage < minVolt) minVolt = voltage;
-        if (voltage > maxVolt) maxVolt = voltage;
-        sumVolt += voltage;
-
-        // Print first 10 samples
-        if (i < 10) {
-            Serial.printf("Sample %d: Raw=%ld, Voltage=%.4f V\n", i, raw,
-                          voltage);
-        }
-
-        delay(2);
     }
 
-    float avgVolt = sumVolt / 100;
+    float avgVolt = sumVolt / samples;
     float peakToPeak = maxVolt - minVolt;
+    float peakAmplitude = peakToPeak / 2.0;
+    float estimatedRMS = peakAmplitude / 1.414;
 
-    Serial.println("\nRaw Readings:");
-    Serial.printf("- Raw range: %ld to %ld\n", minRaw, maxRaw);
-    Serial.printf("- Voltage range: %.4f V to %.4f V\n", minVolt, maxVolt);
-    Serial.printf("- Average: %.4f V\n", avgVolt);
-    Serial.printf("- Peak-to-Peak: %.4f V (%.2f mV)\n", peakToPeak,
-                  peakToPeak * 1000);
-
-    // Calculate what the calibration factor should be
-    float estimatedRMS = peakToPeak / (2.0 * sqrt(2.0));
-    Serial.printf("\nEstimated RMS (uncalibrated): %.3f V\n", estimatedRMS);
-    if (estimatedRMS > 0.1) {
-        Serial.printf("Suggested calibration factor for 120VAC: %.1f\n",
-                      120.0 / estimatedRMS);
-    }
-    Serial.println("\n");
+    Serial.println("\n=== RESULTS ===");
+    Serial.printf("Samples collected: %d\n", samples);
+    Serial.printf("DC Average: %.4f V\n", avgVolt);
+    Serial.printf("Min: %.4f V, Max: %.4f V\n", minVolt, maxVolt);
+    Serial.printf("Peak-to-Peak: %.4f V (%.2f mV)\n", peakToPeak, peakToPeak * 1000);
+    Serial.printf("Peak Amplitude: %.4f V\n", peakAmplitude);
+    Serial.printf("Estimated RMS (uncalibrated): %.4f V\n", estimatedRMS);
+    Serial.printf("Required cal factor for 120V: %.1f\n", 120.0 / estimatedRMS);
+    Serial.printf("Current DC_OFFSET global: %.4f V\n", DC_OFFSET);
+    Serial.printf("DC drift from measured: %.4f V\n", avgVolt - DC_OFFSET);
+    Serial.println("===================\n");
 }
 
 //=========================================================================================================
@@ -985,6 +1128,8 @@ void handleRoot() {
     html += ".event-table tr:hover { background: #f5f5f5; }";
     html += ".btn { display: inline-block; padding: 10px 20px; margin: 5px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; border: none; cursor: pointer; }";
     html += ".btn:hover { background: #0056b3; }";
+    html += ".btn-good { background: #00cc00; }";
+    html += ".btn-warning { background: #999900; }";
     html += ".btn-danger { background: #dc3545; }";
     html += ".btn-danger:hover { background: #c82333; }";
     html += ".button-row { text-align: center; margin: 20px 0; }";
@@ -1019,9 +1164,6 @@ void handleRoot() {
     html += "<div class='" + voltageClass + "'>";
     html += "<div class='metric-label'>Current Voltage</div>";
     html += "<div class='metric-value'>" + String(voltage, 1) + " V RMS</div>";
-    html +=
-        "<div class='note'>24-bit ADS1256 @ 1000 SPS | 1-second averaging (60 "
-        "cycles) | Auto-calibrated</div>";
     html += "</div>";
 
     html += "<div class='metric'>";
@@ -1069,14 +1211,16 @@ void handleRoot() {
     html += "<div style='font-size: 16px; margin-top: 5px;'>";
     html += "Updates: " + String(samples) + "<br>";
     html += "DC Offset: " + String(DC_OFFSET, 3) + " V<br>";
-    html += "Calibration Factor: " + String(CALIBRATION_FACTOR, 3) + "<br>";
+    html += "Calibration Factor: " + String(calibrationFactor, 3) + "<br>";
     html += "Uptime: " + String(millis() / 1000) + " seconds<br>";
     html += "</div></div>";
 
     // Control buttons
     html += "<div class='button-row'>";
+    html += "<a href='/graph' class='btn btn-good'>Graph</a>";
     html += "<a href='/calibrate' class='btn'>Calibrate to 120V</a>";
-    html += "<a href='/reset' class='btn btn-danger'>Reset Min/Max & Events</a>";
+    html += "<a href='/reset' class='btn btn-warning'>Clear Events</a>";
+    html += "<a href='/wifireset' class='btn btn-danger'>Reset WIFI</a>";
     html += "</div>";
 
     char timestamp[32];
@@ -1095,6 +1239,28 @@ void handleRoot() {
     html += "</div></body></html>";
 
     server.send(200, "text/html", html);
+}
+
+//------------------------------------------------------
+// fetches current timestamp and voltage
+
+void handleCurrent() {
+    // Get current timestamp
+    char timeStr[32];
+    getTimestamp(timeStr, sizeof(timeStr));
+
+    // Get current voltage
+    xSemaphoreTake(dataMutex, portMAX_DELAY);
+    float voltage = voltageData.currentVoltage;
+    xSemaphoreGive(dataMutex);
+
+    // Return JSON
+    String json = "{";
+    json += "\"timestamp\":\"" + String(timeStr) + "\",";
+    json += "\"voltage\":" + String(voltage, 2);
+    json += "}";
+
+    server.send(200, "application/json", json);
 }
 
 //-----------------------------------------------------
@@ -1124,6 +1290,16 @@ void handleCalibrate() {
 
     // Trigger calibration
     calibrateADCtoRMS();
+
+    // reset high/low events
+    // but don't clear event log!!
+
+    xSemaphoreTake(dataMutex, portMAX_DELAY);
+    voltageData.lowVoltage = 120.0;
+    voltageData.highVoltage = 120.0;
+    voltageData.lowVoltageEvent = false;
+    voltageData.highVoltageEvent = false;
+    xSemaphoreGive(dataMutex);
 }
 
 //-----------------------------------------------------
@@ -1176,5 +1352,139 @@ void handleData() {
     json += "}";
     xSemaphoreGive(dataMutex);
 
+    server.send(200, "text/html", json);
+}
+
+void handleWifiReset() {
+    String json = "{";
+    json += "Erasing WIFI presets!<p>";
+    json += "You'll need to reconnect to Volta2000 on your phone<br>";
+    json += "and connect to a wifi.";
+    json += "}";
     server.send(200, "application/json", json);
+
+    wm.resetSettings();
+    ESP.restart();
+}
+
+void handleGraph() {
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta charset='UTF-8'>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
+    html += "<title>Voltage Graph - Volta2000</title>";
+    html += "<style>";
+    html += "body { font-family: Arial, sans-serif; margin: 20px; background: #f0f0f0; }";
+    html += ".container { max-width: 1300px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }";
+    html += "h1 { color: #333; border-bottom: 2px solid #007bff; padding-bottom: 10px; }";
+    html += ".chart-container { width: 1200px; height: 900px; margin: 20px auto; overflow-x: auto; }";
+    html += "#chart { width: 1200px; height: 900px; }";
+    html += ".stats { display: flex; justify-content: space-around; margin: 20px 0; }";
+    html += ".stat { text-align: center; padding: 10px; background: #f8f9fa; border-radius: 5px; }";
+    html += ".stat-value { font-size: 24px; font-weight: bold; color: #007bff; }";
+    html += ".stat-label { font-size: 12px; color: #666; }";
+    html += ".btn { display: inline-block; padding: 10px 20px; margin: 10px 5px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; }";
+    html += ".btn:hover { background: #0056b3; }";
+    html += "</style>";
+    html += "<script src='https://cdn.jsdelivr.net/npm/chart.js@3.9.1/dist/chart.min.js'></script>";
+    html += "</head><body>";
+    html += "<div class='container'>";
+    html += "<h1>⚡ Volta2000 - Real-Time Voltage Graph</h1>";
+    html += "<div class='stats'>";
+    html += "<div class='stat'><div class='stat-value' id='currentV'>--</div><div class='stat-label'>Current (V RMS)</div></div>";
+    html += "<div class='stat'><div class='stat-value' id='minV'>--</div><div class='stat-label'>Minimum (V)</div></div>";
+    html += "<div class='stat'><div class='stat-value' id='maxV'>--</div><div class='stat-label'>Maximum (V)</div></div>";
+    html += "<div class='stat'><div class='stat-value' id='avgV'>--</div><div class='stat-label'>Average (V)</div></div>";
+    html += "</div>";
+    html += "<div class='chart-container'>";
+    html += "<canvas id='chart' width='1200' height='900'></canvas>";
+    html += "</div>";
+    html += "<div style='text-align: center;'>";
+    html += "<a href='/' class='btn'>Back to Dashboard</a>";
+    html += "</div>";
+    html += "</div>";
+
+    // JavaScript for chart and data fetching
+    html += "<script>";
+    html += "const MAX_POINTS = 600;";                              // 600 seconds = 10 minutes
+    html += "let voltageData = new Array(MAX_POINTS).fill(null);";  // Pre-allocate array with nulls
+    html += "let currentIndex = 0;";
+    html += "let startTime = Date.now();";
+
+    // Create fixed time labels 0-599
+    html += "let timeLabels = [];";
+    html += "for(let i = 0; i < MAX_POINTS; i++) { timeLabels.push(i); }";
+
+    html += "const ctx = document.getElementById('chart').getContext('2d');";
+    html += "const chart = new Chart(ctx, {";
+    html += "  type: 'line',";
+    html += "  data: {";
+    html += "    labels: timeLabels,";
+    html += "    datasets: [{";
+    html += "      label: 'Voltage (V RMS)',";
+    html += "      data: voltageData,";
+    html += "      borderColor: '#007bff',";
+    html += "      backgroundColor: 'rgba(0, 123, 255, 0.1)',";
+    html += "      borderWidth: 2,";
+    html += "      pointRadius: 1,";
+    html += "      tension: 0.1,";
+    html += "      spanGaps: false";  // Don't connect across null values
+    html += "    }]";
+    html += "  },";
+    html += "  options: {";
+    html += "    responsive: false,";
+    html += "    maintainAspectRatio: false,";
+    html += "    scales: {";
+    html += "      x: { ";
+    html += "        title: { display: true, text: 'Time (seconds)' },";
+    html += "        min: 0,";
+    html += "        max: 599";
+    html += "      },";
+    html += "      y: { ";
+    html += "        title: { display: true, text: 'Voltage (V RMS)' },";
+    html += "        min: 100,";
+    html += "        max: 150";
+    html += "      }";
+    html += "    },";
+    html += "    animation: { duration: 0 },";
+    html += "    plugins: {";
+    html += "      legend: { display: true, position: 'top' }";
+    html += "    }";
+    html += "  }";
+    html += "});";
+
+    html += "function updateChart() {";
+    html += "  fetch('/current')";
+    html += "    .then(response => response.json())";
+    html += "    .then(data => {";
+    html += "      const elapsed = Math.floor((Date.now() - startTime) / 1000);";
+    html += "      if (elapsed < MAX_POINTS) {";
+    html += "        voltageData[elapsed] = data.voltage;";
+    html += "        currentIndex = elapsed;";
+    html += "      } else {";
+    html += "        const idx = elapsed % MAX_POINTS;";
+    html += "        voltageData[idx] = data.voltage;";
+    html += "        currentIndex = idx;";
+    html += "      }";
+    html += "      chart.update();";
+    html += "      document.getElementById('currentV').textContent = data.voltage.toFixed(1);";
+    html += "      const validData = voltageData.filter(v => v !== null);";
+    html += "      if (validData.length > 0) {";
+    html += "        const min = Math.min(...validData);";
+    html += "        const max = Math.max(...validData);";
+    html += "        const avg = (validData.reduce((a,b) => a+b, 0) / validData.length);";
+    html += "        document.getElementById('minV').textContent = min.toFixed(1);";
+    html += "        document.getElementById('maxV').textContent = max.toFixed(1);";
+    html += "        document.getElementById('avgV').textContent = avg.toFixed(1);";
+    html += "      }";
+    html += "    })";
+    html += "    .catch(error => console.error('Error:', error));";
+    html += "}";
+
+    html += "updateChart();";
+    html += "setInterval(updateChart, 1000);";  // Update every second
+    html += "</script>";
+
+    html += "</body></html>";
+
+    server.send(200, "text/html", html);
 }
